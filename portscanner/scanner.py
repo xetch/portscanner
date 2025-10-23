@@ -4,13 +4,14 @@ import socket
 import concurrent.futures
 from dataclasses import dataclass
 from enum import Enum
-from typing import List, Optional, Tuple
+from typing import List, Optional, Callable
 
-from portscanner.config import DEFAULT_TIMEOUT, DEFAULT_THREADS
+from .config import DEFAULT_TIMEOUT, DEFAULT_THREADS
+from .utils import validate_port
 
 
 class PortStatus(Enum):
-    """Status of a scanned port."""
+    """Enum representing possible port states."""
     OPEN = "open"
     CLOSED = "closed"
     FILTERED = "filtered"
@@ -22,14 +23,11 @@ class ScanResult:
     port: int
     status: PortStatus
     service: Optional[str] = None
-    
-    def __str__(self) -> str:
-        service_info = f" ({self.service})" if self.service else ""
-        return f"Port {self.port}: {self.status.value}{service_info}"
+    banner: Optional[str] = None
 
 
 class PortScanner:
-    """TCP port scanner for checking open ports on hosts."""
+    """A class for scanning ports on a target host."""
     
     def __init__(
         self,
@@ -42,7 +40,7 @@ class PortScanner:
         Args:
             host: Target hostname or IP address
             timeout: Connection timeout in seconds
-            threads: Number of concurrent scanning threads
+            threads: Number of concurrent threads for scanning
         """
         self.host = host
         self.timeout = timeout
@@ -50,7 +48,7 @@ class PortScanner:
         self._resolved_ip: Optional[str] = None
     
     def resolve_host(self) -> str:
-        """Resolve hostname to IP address.
+        """Resolve the hostname to an IP address.
         
         Returns:
             Resolved IP address
@@ -62,54 +60,93 @@ class PortScanner:
             self._resolved_ip = socket.gethostbyname(self.host)
         return self._resolved_ip
     
-    def scan_port(self, port: int) -> ScanResult:
+    def _scan_single_port(self, port: int) -> ScanResult:
         """Scan a single port on the target host.
         
         Args:
-            port: Port number to scan (1-65535)
+            port: Port number to scan
             
         Returns:
-            ScanResult with port status
+            ScanResult with port status and optional service info
         """
-        if not 1 <= port <= 65535:
-            raise ValueError(f"Port must be between 1 and 65535, got {port}")
+        if not validate_port(port):
+            raise ValueError(f"Invalid port number: {port}")
         
         try:
-            ip = self.resolve_host()
-        except socket.gaierror:
-            return ScanResult(port=port, status=PortStatus.FILTERED)
-        
-        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        sock.settimeout(self.timeout)
-        
-        try:
-            result = sock.connect_ex((ip, port))
-            if result == 0:
-                service = self._get_service_name(port)
-                return ScanResult(port=port, status=PortStatus.OPEN, service=service)
-            else:
-                return ScanResult(port=port, status=PortStatus.CLOSED)
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+                sock.settimeout(self.timeout)
+                result = sock.connect_ex((self.host, port))
+                
+                if result == 0:
+                    service = self._get_service_name(port)
+                    banner = self._grab_banner(sock, port)
+                    return ScanResult(
+                        port=port,
+                        status=PortStatus.OPEN,
+                        service=service,
+                        banner=banner
+                    )
+                else:
+                    return ScanResult(port=port, status=PortStatus.CLOSED)
+                    
         except socket.timeout:
             return ScanResult(port=port, status=PortStatus.FILTERED)
-        except socket.error:
+        except OSError:
             return ScanResult(port=port, status=PortStatus.FILTERED)
-        finally:
-            sock.close()
     
-    def scan_ports(self, ports: List[int]) -> List[ScanResult]:
+    def _get_service_name(self, port: int) -> Optional[str]:
+        """Get the common service name for a port.
+        
+        Args:
+            port: Port number
+            
+        Returns:
+            Service name if known, None otherwise
+        """
+        try:
+            return socket.getservbyport(port)
+        except OSError:
+            return None
+    
+    def _grab_banner(self, sock: socket.socket, port: int) -> Optional[str]:
+        """Attempt to grab a service banner from an open port.
+        
+        Args:
+            sock: Connected socket
+            port: Port number
+            
+        Returns:
+            Banner string if available, None otherwise
+        """
+        try:
+            sock.settimeout(1.0)
+            sock.send(b'\r\n')
+            banner = sock.recv(1024).decode('utf-8', errors='ignore').strip()
+            return banner if banner else None
+        except (socket.timeout, OSError, UnicodeDecodeError):
+            return None
+    
+    def scan(
+        self,
+        ports: List[int],
+        progress_callback: Optional[Callable[[int, int], None]] = None
+    ) -> List[ScanResult]:
         """Scan multiple ports concurrently.
         
         Args:
-            ports: List of port numbers to scan
+            ports: List of ports to scan
+            progress_callback: Optional callback(completed, total) for progress updates
             
         Returns:
-            List of ScanResult objects sorted by port number
+            List of ScanResult objects
         """
         results = []
+        total = len(ports)
+        completed = 0
         
         with concurrent.futures.ThreadPoolExecutor(max_workers=self.threads) as executor:
             future_to_port = {
-                executor.submit(self.scan_port, port): port
+                executor.submit(self._scan_single_port, port): port
                 for port in ports
             }
             
@@ -117,39 +154,27 @@ class PortScanner:
                 try:
                     result = future.result()
                     results.append(result)
-                except Exception:
+                except Exception as e:
                     port = future_to_port[future]
                     results.append(ScanResult(port=port, status=PortStatus.FILTERED))
+                
+                completed += 1
+                if progress_callback:
+                    progress_callback(completed, total)
         
-        return sorted(results, key=lambda r: r.port)
+        # Sort results by port number
+        results.sort(key=lambda r: r.port)
+        return results
     
     def scan_range(self, start_port: int, end_port: int) -> List[ScanResult]:
         """Scan a range of ports.
         
         Args:
-            start_port: First port in range (inclusive)
-            end_port: Last port in range (inclusive)
+            start_port: Starting port number
+            end_port: Ending port number (inclusive)
             
         Returns:
             List of ScanResult objects
         """
-        if start_port > end_port:
-            start_port, end_port = end_port, start_port
-        
         ports = list(range(start_port, end_port + 1))
-        return self.scan_ports(ports)
-    
-    @staticmethod
-    def _get_service_name(port: int) -> Optional[str]:
-        """Get the common service name for a port.
-        
-        Args:
-            port: Port number
-            
-        Returns:
-            Service name or None if unknown
-        """
-        try:
-            return socket.getservbyport(port, 'tcp')
-        except (socket.error, OSError):
-            return None
+        return self.scan(ports)
