@@ -1,119 +1,143 @@
-"""Export functionality for port scan results."""
+"""Export functionality for port scan results.
+
+This module provides the Exporter class for saving scan results
+to various file formats including JSON and plain text.
+"""
 
 import json
 from datetime import datetime
+from typing import List, Dict
 from pathlib import Path
-from typing import List, Dict, Any
-
-from portscanner.scanner import PortResult
 
 
 class Exporter:
-    """Handles exporting scan results to various formats."""
+    """Export port scan results to various file formats.
     
-    def __init__(self, results: List[PortResult], host: str):
+    Supports exporting to JSON format for machine-readable output
+    or plain text for human-readable reports.
+    
+    Attributes:
+        results (List[Dict]): The scan results to export.
+        host (str): The scanned host (included in export metadata).
+    
+    Example:
+        >>> results = [{'port': 80, 'status': 'open', 'service': 'http'}]
+        >>> exporter = Exporter(results, 'localhost')
+        >>> exporter.to_json('scan_results.json')
+        >>> exporter.to_text('scan_results.txt')
+    """
+    
+    def __init__(self, results: List[Dict], host: str):
+        """Initialize the Exporter with scan results.
+        
+        Args:
+            results: List of port scan result dictionaries.
+            host: The hostname or IP that was scanned.
+        """
         self.results = results
         self.host = host
         self.timestamp = datetime.now().isoformat()
     
-    def to_dict(self) -> Dict[str, Any]:
-        """Convert results to a dictionary format."""
-        return {
-            "host": self.host,
-            "timestamp": self.timestamp,
-            "total_scanned": len(self.results),
-            "open_ports": len([r for r in self.results if r.status == "open"]),
-            "closed_ports": len([r for r in self.results if r.status == "closed"]),
-            "filtered_ports": len([r for r in self.results if r.status == "filtered"]),
-            "results": [
-                {
-                    "port": r.port,
-                    "status": r.status,
-                    "service": r.service
-                }
-                for r in self.results
-            ]
-        }
-    
-    def export_json(self, filepath: str) -> str:
+    def to_json(self, filepath: str) -> None:
         """Export results to a JSON file.
         
+        Creates a JSON file containing scan metadata and results.
+        The output includes timestamp, host, and all scan results.
+        
         Args:
-            filepath: Path to the output file.
-            
-        Returns:
-            The absolute path to the created file.
+            filepath: Path to the output JSON file.
+        
+        Raises:
+            IOError: If the file cannot be written.
+        
+        Example:
+            >>> exporter.to_json('results.json')
+            # Creates file with structure:
+            # {
+            #   "timestamp": "2024-01-15T10:30:00",
+            #   "host": "localhost",
+            #   "results": [...]
+            # }
         """
+        data = {
+            'timestamp': self.timestamp,
+            'host': self.host,
+            'total_ports_scanned': len(self.results),
+            'open_ports': len([r for r in self.results if r['status'] == 'open']),
+            'results': self.results
+        }
+        
         path = Path(filepath)
-        if not path.suffix:
-            path = path.with_suffix('.json')
-        
-        path.parent.mkdir(parents=True, exist_ok=True)
-        
-        with open(path, 'w', encoding='utf-8') as f:
-            json.dump(self.to_dict(), f, indent=2)
-        
-        return str(path.absolute())
+        with open(path, 'w') as f:
+            json.dump(data, f, indent=2)
     
-    def export_text(self, filepath: str) -> str:
+    def to_text(self, filepath: str) -> None:
         """Export results to a plain text file.
         
+        Creates a human-readable text report of the scan results.
+        
         Args:
-            filepath: Path to the output file.
-            
-        Returns:
-            The absolute path to the created file.
+            filepath: Path to the output text file.
+        
+        Raises:
+            IOError: If the file cannot be written.
+        
+        Example:
+            >>> exporter.to_text('results.txt')
+            # Creates formatted text report
         """
         path = Path(filepath)
-        if not path.suffix:
-            path = path.with_suffix('.txt')
-        
-        path.parent.mkdir(parents=True, exist_ok=True)
         
         lines = [
             f"Port Scan Report",
-            f"="*50,
+            f"=" * 50,
             f"Host: {self.host}",
-            f"Scan Time: {self.timestamp}",
-            f"",
-            f"Summary:",
-            f"  Total ports scanned: {len(self.results)}",
-            f"  Open: {len([r for r in self.results if r.status == 'open'])}",
-            f"  Closed: {len([r for r in self.results if r.status == 'closed'])}",
-            f"  Filtered: {len([r for r in self.results if r.status == 'filtered'])}",
-            f"",
-            f"Detailed Results:",
-            f"-"*50,
+            f"Timestamp: {self.timestamp}",
+            f"Total ports scanned: {len(self.results)}",
+            f"=" * 50,
+            "",
+            f"{'PORT':<10} {'STATUS':<12} {'SERVICE':<20}",
+            f"-" * 42
         ]
         
         for result in self.results:
-            service_info = f" ({result.service})" if result.service != "unknown" else ""
-            lines.append(f"  Port {result.port:5d}: {result.status:10s}{service_info}")
+            service = result.get('service') or 'unknown'
+            lines.append(
+                f"{result['port']:<10} {result['status']:<12} {service:<20}"
+            )
         
-        lines.append(f"-"*50)
-        lines.append(f"End of Report")
+        lines.append("")
+        lines.append(f"=" * 50)
+        open_count = len([r for r in self.results if r['status'] == 'open'])
+        lines.append(f"Open ports found: {open_count}")
         
-        with open(path, 'w', encoding='utf-8') as f:
+        with open(path, 'w') as f:
             f.write('\n'.join(lines))
-        
-        return str(path.absolute())
     
-    def export(self, filepath: str, format: str = "json") -> str:
-        """Export results to the specified format.
+    def get_summary(self) -> Dict:
+        """Get a summary of the scan results.
         
-        Args:
-            filepath: Path to the output file.
-            format: Export format ('json' or 'text').
-            
         Returns:
-            The absolute path to the created file.
-            
-        Raises:
-            ValueError: If format is not supported.
+            A dictionary containing scan statistics including
+            total ports scanned and counts by status.
+        
+        Example:
+            >>> summary = exporter.get_summary()
+            >>> print(summary['open'])
+            3
         """
-        if format == "json":
-            return self.export_json(filepath)
-        elif format == "text":
-            return self.export_text(filepath)
-        else:
-            raise ValueError(f"Unsupported export format: {format}. Use 'json' or 'text'.")
+        summary = {
+            'host': self.host,
+            'timestamp': self.timestamp,
+            'total': len(self.results),
+            'open': 0,
+            'closed': 0,
+            'filtered': 0
+        }
+        
+        for result in self.results:
+            status = result['status']
+            if status in summary:
+                summary[status] += 1
+        
+        return summary
