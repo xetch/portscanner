@@ -1,173 +1,167 @@
-"""Port scanning functionality for the portscanner package.
-
-This module provides the PortScanner class which handles all port scanning
-operations including single port scans and range scans.
-"""
+"""Port scanning functionality."""
 
 import socket
-from typing import List, Dict, Optional
-from concurrent.futures import ThreadPoolExecutor, as_completed
+import concurrent.futures
+from typing import List, Dict, Any, Optional
+from dataclasses import dataclass
+from enum import Enum
 
-from portscanner.config import DEFAULT_TIMEOUT, DEFAULT_THREADS
-from portscanner.utils import colorize, PortStatus
+from .config import ScanConfig, DEFAULT_TIMEOUT, DEFAULT_MAX_THREADS
+
+
+class PortStatus(Enum):
+    """Enumeration of possible port states."""
+    OPEN = "open"
+    CLOSED = "closed"
+    FILTERED = "filtered"
+    ERROR = "error"
+
+
+@dataclass
+class PortResult:
+    """Result of scanning a single port."""
+    port: int
+    status: PortStatus
+    service: Optional[str] = None
+    error_message: Optional[str] = None
 
 
 class PortScanner:
-    """A class for scanning ports on a target host.
-    
-    This scanner supports single port scanning, range scanning, and
-    concurrent scanning for improved performance.
-    
-    Attributes:
-        host (str): The target hostname or IP address.
-        timeout (float): Connection timeout in seconds.
-        threads (int): Number of concurrent threads for scanning.
-    
-    Example:
-        >>> scanner = PortScanner('localhost', timeout=1.0)
-        >>> result = scanner.scan_port(80)
-        >>> print(result['status'])
-        'open'
-        
-        >>> results = scanner.scan_range(80, 100)
-        >>> open_ports = [r for r in results if r['status'] == 'open']
-    """
-    
-    def __init__(self, host: str, timeout: float = DEFAULT_TIMEOUT, 
-                 threads: int = DEFAULT_THREADS):
-        """Initialize the PortScanner.
-        
-        Args:
-            host: Target hostname or IP address to scan.
-            timeout: Connection timeout in seconds. Defaults to 1.0.
-            threads: Number of concurrent threads. Defaults to 100.
-        
-        Raises:
-            ValueError: If host is empty or timeout/threads are invalid.
-        """
-        if not host:
-            raise ValueError("Host cannot be empty")
-        if timeout <= 0:
-            raise ValueError("Timeout must be positive")
-        if threads <= 0:
-            raise ValueError("Thread count must be positive")
-            
-        self.host = host
-        self.timeout = timeout
-        self.threads = threads
-    
-    def scan_port(self, port: int) -> Dict:
-        """Scan a single port on the target host.
-        
-        Attempts to establish a TCP connection to determine if the port
-        is open, closed, or filtered.
-        
-        Args:
-            port: The port number to scan (1-65535).
-        
-        Returns:
-            A dictionary containing:
-                - port (int): The scanned port number
-                - status (str): 'open', 'closed', or 'filtered'
-                - service (str): Known service name if available
-        
-        Example:
-            >>> scanner = PortScanner('localhost')
-            >>> result = scanner.scan_port(22)
-            >>> result
-            {'port': 22, 'status': 'open', 'service': 'ssh'}
-        """
+    """Scanner for checking port status on hosts."""
+
+    # Common port to service mapping
+    COMMON_PORTS = {
+        21: "ftp",
+        22: "ssh",
+        23: "telnet",
+        25: "smtp",
+        53: "dns",
+        80: "http",
+        110: "pop3",
+        143: "imap",
+        443: "https",
+        993: "imaps",
+        995: "pop3s",
+        3306: "mysql",
+        5432: "postgresql",
+        6379: "redis",
+        8080: "http-alt",
+        27017: "mongodb",
+    }
+
+    def __init__(self, config: Optional[ScanConfig] = None):
+        """Initialize scanner with configuration."""
+        self.config = config or ScanConfig()
+
+    def scan_port(self, host: str, port: int) -> PortResult:
+        """Scan a single port on the specified host."""
         try:
             sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            sock.settimeout(self.timeout)
-            result = sock.connect_ex((self.host, port))
+            sock.settimeout(self.config.timeout)
+            
+            result = sock.connect_ex((host, port))
             sock.close()
-            
+
             if result == 0:
-                status = PortStatus.OPEN
+                service = self.COMMON_PORTS.get(port)
+                return PortResult(port=port, status=PortStatus.OPEN, service=service)
+            elif result == 111:  # Connection refused
+                return PortResult(port=port, status=PortStatus.CLOSED)
             else:
-                status = PortStatus.CLOSED
+                return PortResult(port=port, status=PortStatus.CLOSED)
+
         except socket.timeout:
-            status = PortStatus.FILTERED
-        except socket.error:
-            status = PortStatus.FILTERED
-        
-        service = self._get_service_name(port)
-        
-        return {
-            'port': port,
-            'status': status,
-            'service': service
-        }
-    
-    def scan_range(self, start_port: int, end_port: int) -> List[Dict]:
-        """Scan a range of ports concurrently.
-        
-        Uses thread pool for concurrent scanning to improve performance
-        when scanning multiple ports.
-        
-        Args:
-            start_port: The first port in the range (inclusive).
-            end_port: The last port in the range (inclusive).
-        
-        Returns:
-            A list of dictionaries, each containing port scan results.
-            Results are sorted by port number.
-        
-        Raises:
-            ValueError: If port range is invalid.
-        
-        Example:
-            >>> scanner = PortScanner('localhost')
-            >>> results = scanner.scan_range(80, 85)
-            >>> len(results)
-            6
-        """
-        if start_port > end_port:
-            raise ValueError("Start port must be <= end port")
-        if start_port < 1 or end_port > 65535:
-            raise ValueError("Ports must be in range 1-65535")
-        
+            return PortResult(port=port, status=PortStatus.FILTERED)
+        except PermissionError:
+            return PortResult(
+                port=port, 
+                status=PortStatus.ERROR,
+                error_message="Permission denied - try running with elevated privileges"
+            )
+        except OSError as e:
+            if e.errno == 101:  # Network unreachable
+                return PortResult(
+                    port=port,
+                    status=PortStatus.ERROR,
+                    error_message="Network unreachable"
+                )
+            elif e.errno == 113:  # No route to host
+                return PortResult(
+                    port=port,
+                    status=PortStatus.ERROR,
+                    error_message="No route to host"
+                )
+            return PortResult(
+                port=port, 
+                status=PortStatus.FILTERED,
+                error_message=str(e)
+            )
+        except socket.gaierror as e:
+            return PortResult(
+                port=port,
+                status=PortStatus.ERROR,
+                error_message=f"DNS resolution failed: {e}"
+            )
+        except Exception as e:
+            return PortResult(
+                port=port, 
+                status=PortStatus.ERROR,
+                error_message=str(e)
+            )
+
+    def scan_ports(self, host: str, ports: List[int]) -> List[PortResult]:
+        """Scan multiple ports on the specified host."""
         results = []
-        ports = range(start_port, end_port + 1)
         
-        with ThreadPoolExecutor(max_workers=self.threads) as executor:
-            futures = {executor.submit(self.scan_port, port): port 
-                      for port in ports}
-            
-            for future in as_completed(futures):
-                results.append(future.result())
-        
-        return sorted(results, key=lambda x: x['port'])
-    
-    def scan_ports(self, *ports: int) -> List[Dict]:
-        """Scan specific ports.
-        
-        Args:
-            *ports: Variable number of port numbers to scan.
-        
-        Returns:
-            A list of scan results for each specified port.
-        
-        Example:
-            >>> scanner = PortScanner('localhost')
-            >>> results = scanner.scan_ports(22, 80, 443)
-        """
-        results = []
-        for port in ports:
-            results.append(self.scan_port(port))
-        return results
-    
-    def _get_service_name(self, port: int) -> Optional[str]:
-        """Get the common service name for a port.
-        
-        Args:
-            port: The port number to look up.
-        
-        Returns:
-            The service name if known, None otherwise.
-        """
+        # Validate host first
         try:
-            return socket.getservbyport(port)
-        except OSError:
-            return None
+            socket.gethostbyname(host)
+        except socket.gaierror as e:
+            # Return error for all ports if host is invalid
+            return [
+                PortResult(
+                    port=port,
+                    status=PortStatus.ERROR,
+                    error_message=f"Cannot resolve host '{host}': {e}"
+                )
+                for port in ports
+            ]
+        
+        with concurrent.futures.ThreadPoolExecutor(
+            max_workers=self.config.max_threads
+        ) as executor:
+            future_to_port = {
+                executor.submit(self.scan_port, host, port): port
+                for port in ports
+            }
+
+            for future in concurrent.futures.as_completed(future_to_port):
+                try:
+                    result = future.result(timeout=self.config.timeout + 5)
+                    results.append(result)
+                except concurrent.futures.TimeoutError:
+                    port = future_to_port[future]
+                    results.append(PortResult(
+                        port=port,
+                        status=PortStatus.FILTERED,
+                        error_message="Scan timed out"
+                    ))
+                except Exception as e:
+                    port = future_to_port[future]
+                    results.append(PortResult(
+                        port=port,
+                        status=PortStatus.ERROR,
+                        error_message=str(e)
+                    ))
+
+        # Sort results by port number
+        results.sort(key=lambda r: r.port)
+        return results
+
+    def scan_range(self, host: str, start_port: int, end_port: int) -> List[PortResult]:
+        """Scan a range of ports on the specified host."""
+        if start_port < 1 or end_port > 65535 or start_port > end_port:
+            raise ValueError("Invalid port range. Ports must be between 1-65535.")
+        
+        ports = list(range(start_port, end_port + 1))
+        return self.scan_ports(host, ports)
